@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Piano Kamera AI</title>
+    <style>
+        /* --- Import Font --- */
+        @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600&display=swap');
+
+        :root {
+            --bg-color: #1a1a2e;
+            --key-white: #ffffff;
+            --key-black: #2a2a3e;
+            --key-white-active: #00aaff;
+            --key-black-active: #00aaff;
+            --accent: #e94560;
+        }
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Poppins', sans-serif;
+            background-color: var(--bg-color);
+            color: white;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            overflow: hidden;
+            -webkit-user-select: none; /* Mencegah seleksi teks */
+            user-select: none;
+        }
+
+        /* --- Kontainer Utama --- */
+        .main-container {
+            position: relative;
+            width: 100%;
+            max-width: 900px;
+            aspect-ratio: 16 / 9;
+            background: #000;
+            border-radius: 12px;
+            overflow: hidden;
+            border: 2px solid var(--accent);
+            box-shadow: 0 0 30px rgba(233, 69, 96, 0.3);
+        }
+
+        /* Video dari kamera */
+        #webcam-video {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            /* Membalik video agar seperti cermin (untuk kamera depan) */
+            transform: scaleX(-1); 
+        }
+
+        /* Kanvas untuk menggambar piano dan deteksi */
+        #piano-canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 5;
+        }
+
+        /* --- Tombol Kontrol --- */
+        .controls {
+            display: flex;
+            gap: 1rem;
+            margin-top: 1.5rem;
+            z-index: 10;
+        }
+
+        .btn {
+            padding: 0.8rem 1.5rem;
+            border: none;
+            border-radius: 8px;
+            background: var(--accent);
+            color: white;
+            font-size: 1rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s ease;
+        }
+
+        .btn:hover {
+            background: #c31432;
+            transform: translateY(-2px);
+        }
+        
+        #loading-text {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            font-size: 1.5rem;
+            color: white;
+            z-index: 11;
+            display: none; /* Sembunyi awalnya */
+        }
+
+    </style>
+</head>
+<body>
+
+    <div class="main-container">
+        <video id="webcam-video" playsinline autoplay muted></video>
+        
+        <canvas id="piano-canvas"></canvas>
+        
+        <div id="loading-text">Memuat Kamera...</div>
+    </div>
+
+    <div class="controls">
+        <button class="btn" id="switch-camera-btn">Ganti Kamera</button>
+    </div>
+
+    <script>
+        // --- Ambil Elemen HTML ---
+        const video = document.getElementById('webcam-video');
+        const canvas = document.getElementById('piano-canvas');
+        const ctx = canvas.getContext('2d');
+        const switchBtn = document.getElementById('switch-camera-btn');
+        const loadingText = document.getElementById('loading-text');
+
+        let currentStream;
+        let facingMode = 'user'; // 'user' = kamera depan, 'environment' = kamera belakang
+
+        // --- Variabel Piano ---
+        const pianoKeys = [];
+        const whiteKeyWidth = 80;
+        const blackKeyWidth = 50;
+        const blackKeyHeight = 160;
+        
+        // Daftar nada (oktaf 4)
+        const notes = {
+            'C': 261.63, 'C#': 277.18, 'D': 293.66, 'D#': 311.13, 'E': 329.63, 
+            'F': 349.23, 'F#': 369.99, 'G': 392.00, 'G#': 415.30, 'A': 440.00, 
+            'A#': 466.16, 'B': 493.88
+        };
+        const keyMap = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
+        const keyMapBlack = ['C#', 'D#', null, 'F#', 'G#', 'A#', null];
+
+        // --- Inisialisasi Audio (Penting!) ---
+        let audioContext;
+        // Kita perlu oscillator yang sedang aktif agar tidak delay
+        let activeOscillators = {};
+
+        function setupAudio() {
+            if (audioContext) return;
+            audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        }
+
+        function playNote(note) {
+            if (!audioContext) setupAudio();
+            const freq = notes[note];
+            if (!freq) return;
+
+            // Hentikan nada sebelumnya jika masih main
+            if (activeOscillators[note]) {
+                activeOscillators[note].stop();
+            }
+
+            const oscillator = audioContext.createOscillator();
+            const gainNode = audioContext.createGain();
+
+            oscillator.type = 'triangle'; // Suara 'triangle' lebih lembut seperti piano mainan
+            oscillator.frequency.setValueAtTime(freq, audioContext.currentTime);
+
+            gainNode.gain.setValueAtTime(0.5, audioContext.currentTime); // Volume
+            gainNode.gain.exponentialRampToValueAtTime(0.001, audioContext.currentTime + 0.7); // Efek fade out
+
+            oscillator.connect(gainNode);
+            gainNode.connect(audioContext.destination);
+
+            oscillator.start();
+            oscillator.stop(audioContext.currentTime + 0.75); // Mainkan selama 0.75 detik
+
+            activeOscillators[note] = oscillator;
+        }
+
+        // --- Logika Kamera ---
+        async function startCamera(mode) {
+            loadingText.style.display = 'block';
+            if (currentStream) {
+                currentStream.getTracks().forEach(track => track.stop());
+            }
+            try {
+                const constraints = {
+                    video: {
+                        facingMode: mode,
+                        width: { ideal: 1280 },
+                        height: { ideal: 720 }
+                    },
+                    audio: false
+                };
+                currentStream = await navigator.mediaDevices.getUserMedia(constraints);
+                video.srcObject = currentStream;
+                video.onloadedmetadata = () => {
+                    video.play();
+                    // Sesuaikan ukuran kanvas dengan video
+                    canvas.width = video.videoWidth;
+                    canvas.height = video.videoHeight;
+                    loadingText.style.display = 'none';
+                    
+                    // Balik video jika kamera depan
+                    if (mode === 'user') {
+                        video.style.transform = 'scaleX(-1)';
+                    } else {
+                        video.style.transform = 'scaleX(1)';
+                    }
+                    
+                    // Setelah kamera siap, baru kita gambar piano
+                    initializePiano();
+                    // Mulai 'game loop'
+                    runDetection(); 
+                };
+            } catch (err) {
+                console.error("Error mengakses kamera:", err);
+                loadingText.innerText = 'Error Kamera. Izinkan akses?';
+                alert('Tidak bisa mengakses kamera. Pastikan Anda memberi izin.');
+            }
+        }
+
+        // Tombol Ganti Kamera
+        switchBtn.addEventListener('click', () => {
+            setupAudio(); // Inisialisasi audio saat ada interaksi user
+            facingMode = (facingMode === 'user') ? 'environment' : 'user';
+            startCamera(facingMode);
+        });
+
+        // --- Logika Menggambar Piano ---
+        function initializePiano() {
+            pianoKeys.length = 0; // Kosongkan array
+            let keyX = 0;
+            const keyHeight = canvas.height / 3; // Piano memakan 1/3 layar bawah
+
+            // 1. Buat Tuts Putih
+            for (let i = 0; i < 14; i++) { // Buat 2 oktaf
+                const note = keyMap[i % 7];
+                const key = {
+                    note: note,
+                    x: keyX,
+                    y: canvas.height - keyHeight,
+                    width: whiteKeyWidth,
+                    height: keyHeight,
+                    color: 'white',
+                    isPressed: false
+                };
+                pianoKeys.push(key);
+                keyX += whiteKeyWidth;
+            }
+            
+            // 2. Buat Tuts Hitam
+            keyX = 0;
+            for (let i = 0; i < 14; i++) {
+                const note = keyMapBlack[i % 7];
+                if (note) {
+                    const key = {
+                        note: note,
+                        x: keyX + whiteKeyWidth - (blackKeyWidth / 2),
+                        y: canvas.height - keyHeight,
+                        width: blackKeyWidth,
+                        height: blackKeyHeight,
+                        color: 'black',
+                        isPressed: false
+                    };
+                    pianoKeys.push(key);
+                }
+                keyX += whiteKeyWidth;
+            }
+        }
+        
+        function drawPiano() {
+            ctx.clearRect(0, canvas.height * (2/3), canvas.width, canvas.height / 3); // Hanya clear area piano
+            
+            // Gambar tuts putih dulu
+            for (const key of pianoKeys.filter(k => k.color === 'white')) {
+                ctx.fillStyle = key.isPressed ? var(--key-white-active) : var(--key-white);
+                ctx.strokeStyle = '#888';
+                ctx.lineWidth = 2;
+                ctx.fillRect(key.x, key.y, key.width, key.height);
+                ctx.strokeRect(key.x, key.y, key.width, key.height);
+            }
+            // Gambar tuts hitam di atasnya
+            for (const key of pianoKeys.filter(k => k.color === 'black')) {
+                ctx.fillStyle = key.isPressed ? var(--key-black-active) : var(--key-black);
+                ctx.strokeStyle = '#000';
+                ctx.lineWidth = 2;
+                ctx.fillRect(key.x, key.y, key.width, key.height);
+                ctx.strokeRect(key.x, key.y, key.width, key.height);
+            }
+        }
+        
+
+        // =================================================================
+        // --- INI ADALAH BAGIAN UTAMA / SIMULASI AI ---
+        // =================================================================
+        
+        // Simpan posisi "jari" (disimulasikan dengan mouse)
+        let finger = { x: -100, y: -100 };
+        
+        // Variabel untuk melacak tuts yang sedang "ditekan"
+        let lastPressedNote = null;
+
+        function runDetection() {
+            // 1. Hapus kanvas (kecuali area piano yang sudah digambar)
+            ctx.clearRect(0, 0, canvas.width, canvas.height * (2/3));
+            
+            // 2. Gambar Piano
+            drawPiano();
+
+            // 3. --- DI SINILAH BAGIAN AI (MACHINE LEARNING) ---
+            //    Anda akan memanggil model TensorFlow.js/MediaPipe di sini.
+            //    Model itu akan memberi Anda koordinat (x, y) dari ujung jari.
+            //    Contoh: const hand = await model.detect(video);
+            //          if (hand.landmarks) {
+            //              finger.x = hand.landmarks[8].x * canvas.width; // Landmark ke-8 = ujung telunjuk
+            //              finger.y = hand.landmarks[8].y * canvas.height;
+            //          }
+            // --------------------------------------------------
+
+            // 4. SIMULASI: Kita gambar "jari" (titik merah) di posisi `finger`
+            ctx.fillStyle = 'red';
+            ctx.beginPath();
+            ctx.arc(finger.x, finger.y, 10, 0, 2 * Math.PI); // Gambar lingkaran radius 10px
+            ctx.fill();
+
+            // 5. Cek Kolisi (Apakah "jari" menekan tuts?)
+            let currentPressedNote = null;
+            
+            // Reset status 'isPressed'
+            pianoKeys.forEach(key => key.isPressed = false);
+            
+            // Cek tuts hitam dulu (karena di atas)
+            const blackKeys = pianoKeys.filter(k => k.color === 'black');
+            for (const key of blackKeys) {
+                if (isFingerOnKey(finger, key)) {
+                    currentPressedNote = key.note;
+                    key.isPressed = true;
+                    break; // Hentikan jika sudah ketemu
+                }
+            }
+            
+            // Jika tidak kena tuts hitam, cek tuts putih
+            if (!currentPressedNote) {
+                const whiteKeys = pianoKeys.filter(k => k.color === 'white');
+                for (const key of whiteKeys) {
+                    if (isFingerOnKey(finger, key)) {
+                        currentPressedNote = key.note;
+                        key.isPressed = true;
+                        break;
+                    }
+                }
+            }
+            
+            // 6. Mainkan Suara
+            // Cek jika nada yang ditekan BERBEDA dari sebelumnya
+            if (currentPressedNote && currentPressedNote !== lastPressedNote) {
+                playNote(currentPressedNote);
+            }
+            lastPressedNote = currentPressedNote;
+
+            // 7. Ulangi terus menerus
+            requestAnimationFrame(runDetection);
+        }
+
+        function isFingerOnKey(finger, key) {
+            return finger.x > key.x &&
+                   finger.x < key.x + key.width &&
+                   finger.y > key.y &&
+                   finger.y < key.y + key.height;
+        }
+
+        // --- Event Listener untuk Mouse (Simulasi Jari) ---
+        // Ini untuk menggerakkan "jari" palsu
+        canvas.addEventListener('mousemove', (e) => {
+            const rect = canvas.getBoundingClientRect();
+            // Kita perlu menghitung skala jika ukuran canvas beda dengan ukuran display
+            const scaleX = canvas.width / rect.width;
+            const scaleY = canvas.height / rect.height;
+            
+            finger.x = (e.clientX - rect.left) * scaleX;
+            finger.y = (e.clientY - rect.top) * scaleY;
+            
+            // Balik koordinat X jika kamera depan (karena cermin)
+            if (facingMode === 'user') {
+                finger.x = canvas.width - finger.x;
+            }
+        });
+
+        // Mulai aplikasi
+        startCamera(facingMode);
+    </script>
+</body>
+</html>
